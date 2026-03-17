@@ -14,7 +14,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1beta1 "k8s.io/api/networking/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,14 +26,13 @@ import (
 type Server struct {
 	clientset         *kubernetes.Clientset
 	namespace         string
-	host              string
 	image             string
 	storageClassName  string
 	workspaceBasePath string
 	workingSecretPath string
-	ingressClassName  string
 	workspacePVCSize  string
 	workingSecretSize string
+	enabledChannels   string
 }
 
 type DeployRequest struct {
@@ -69,14 +67,13 @@ func main() {
 	s := &Server{
 		clientset:         clientset,
 		namespace:         env("NAMESPACE", "default"),
-		host:              env("INGRESS_HOST", "copaw.jlpay.com"),
 		image:             env("COPAW_IMAGE", "agentscope-registry.ap-southeast-1.cr.aliyuncs.com/agentscope/copaw:local-0.0.7"),
 		storageClassName:  os.Getenv("WORKSPACE_STORAGE_CLASS"),
 		workspaceBasePath: env("WORKSPACE_BASE_PATH", "/app/working"),
 		workingSecretPath: env("WORKING_SECRET_PATH", "/app/working.secret"),
-		ingressClassName:  env("INGRESS_CLASS", "nginx"),
 		workspacePVCSize:  env("WORKSPACE_PVC_SIZE", "10Gi"),
 		workingSecretSize: env("WORKING_SECRET_PVC_SIZE", "1Gi"),
+		enabledChannels:   env("COPAW_ENABLED_CHANNELS", "discord,telegram,dingtalk,feishu,qq,console,wecom"),
 	}
 
 	mux := http.NewServeMux()
@@ -130,10 +127,10 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		Message:          "copaw deployed successfully",
 		Deployment:       resources.deployment,
 		Service:          resources.service,
-		Ingress:          resources.ingress,
+		Ingress:          "",
 		WorkspacePVC:     resources.workspacePVC,
 		WorkingSecretPVC: resources.workingSecretPVC,
-		AccessURL:        fmt.Sprintf("https://%s/copaw/%s/", s.host, safeID),
+		AccessURL:        fmt.Sprintf("/copaw/%s", safeID),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -145,7 +142,7 @@ func (s *Server) ensureCopawResources(ctx context.Context, username, employeeID 
 	names := &resourceNames{
 		deployment:       "copaw-" + employeeID,
 		service:          "copaw-" + employeeID,
-		ingress:          "copaw-" + employeeID,
+		ingress:          "",
 		workspacePVC:     "copaw-ws-" + employeeID,
 		workingSecretPVC: "copaw-ws-secret-" + employeeID,
 	}
@@ -166,9 +163,6 @@ func (s *Server) ensureCopawResources(ctx context.Context, username, employeeID 
 		return nil, err
 	}
 	if err := s.applyService(ctx, names.service, labels); err != nil {
-		return nil, err
-	}
-	if err := s.applyIngress(ctx, names.ingress, names.service, employeeID, labels); err != nil {
 		return nil, err
 	}
 
@@ -213,10 +207,15 @@ func (s *Server) applyDeployment(ctx context.Context, name, workspacePVCName, wo
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"oteltype": "loadbalancer"},
 					Containers: []corev1.Container{{
 						Name:  "copaw",
 						Image: s.image,
 						Ports: []corev1.ContainerPort{{ContainerPort: 8088}},
+						Env: []corev1.EnvVar{
+							{Name: "BASE_URL", Value: fmt.Sprintf("/copaw/%s", labels["employee-id"])},
+							{Name: "COPAW_ENABLED_CHANNELS", Value: s.enabledChannels},
+						},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "workspace", MountPath: s.workspaceBasePath},
 							{Name: "working-secret", MountPath: s.workingSecretPath},
@@ -272,50 +271,6 @@ func (s *Server) applyService(ctx context.Context, name string, labels map[strin
 	existing.Spec.Selector = svc.Spec.Selector
 	existing.Spec.Ports = svc.Spec.Ports
 	_, err = s.clientset.CoreV1().Services(s.namespace).Update(ctx, existing, metav1.UpdateOptions{})
-	return err
-}
-
-func (s *Server) applyIngress(ctx context.Context, name, serviceName, employeeID string, labels map[string]string) error {
-	ing := &networkingv1beta1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: s.namespace,
-			Labels:    labels,
-			Annotations: map[string]string{
-				"kubernetes.io/ingress.class":                s.ingressClassName,
-				"nginx.ingress.kubernetes.io/use-regex":      "true",
-				"nginx.ingress.kubernetes.io/rewrite-target": "/$2",
-			},
-		},
-		Spec: networkingv1beta1.IngressSpec{
-			Rules: []networkingv1beta1.IngressRule{{
-				Host: s.host,
-				IngressRuleValue: networkingv1beta1.IngressRuleValue{
-					HTTP: &networkingv1beta1.HTTPIngressRuleValue{Paths: []networkingv1beta1.HTTPIngressPath{{
-						Path: fmt.Sprintf("/copaw/%s(/|$)(.*)", employeeID),
-						Backend: networkingv1beta1.IngressBackend{
-							ServiceName: serviceName,
-							ServicePort: intstr.FromInt(8088),
-						},
-					}}},
-				},
-			}},
-		},
-	}
-
-	existing, err := s.clientset.NetworkingV1beta1().Ingresses(s.namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = s.clientset.NetworkingV1beta1().Ingresses(s.namespace).Create(ctx, ing, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-
-	existing.Labels = merge(existing.Labels, labels)
-	existing.Annotations = merge(existing.Annotations, ing.Annotations)
-	existing.Spec = ing.Spec
-	_, err = s.clientset.NetworkingV1beta1().Ingresses(s.namespace).Update(ctx, existing, metav1.UpdateOptions{})
 	return err
 }
 
@@ -382,4 +337,3 @@ func logRequest(next http.Handler) http.Handler {
 		log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start))
 	})
 }
-
